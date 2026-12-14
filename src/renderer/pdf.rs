@@ -1592,15 +1592,93 @@ fn default_mono_family() -> &'static str {
     "Noto Sans Mono CJK KR"
 }
 
+// Retain font bytes only for this export. Large or unreadable files keep the
+// normal file-backed path, and no writable file is held through a shared mmap.
+#[cfg(not(target_arch = "wasm32"))]
+const PDF_FONT_BYTES_LIMIT: usize = 128 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retain_pdf_font_bytes(
+    fontdb: usvg::fontdb::Database,
+    preferred_families: [&str; 3],
+) -> usvg::fontdb::Database {
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::io::Read;
+    use std::sync::Arc;
+    use usvg::fontdb::{Database, Source, Weight};
+
+    let mut faces = fontdb.faces().collect::<Vec<_>>();
+    // Choose which files fill the budget first. Face registration order below
+    // still follows the original database, so ties in font matching are unchanged.
+    faces.sort_by_key(|face| {
+        let preferred_family = face
+            .families
+            .iter()
+            .any(|(family, _)| preferred_families.contains(&family.as_str()));
+        !(preferred_family && matches!(face.weight, Weight::NORMAL | Weight::BOLD))
+    });
+
+    let mut remaining = PDF_FONT_BYTES_LIMIT;
+    let mut cached = HashMap::new();
+    for face in faces {
+        let Source::File(path) = &face.source else {
+            continue;
+        };
+        cached.entry(path.clone()).or_insert_with(|| {
+            let mut file = File::open(path).ok()?;
+            let metadata = file.metadata().ok()?;
+            let size = usize::try_from(metadata.len()).ok()?;
+            if !metadata.is_file() || size == 0 || size > remaining {
+                return None;
+            }
+            let mut data = vec![0; size];
+            file.read_exact(&mut data).ok()?;
+            if file.read(&mut [0]).ok()? != 0 {
+                return None;
+            }
+            remaining -= size;
+            Some(Arc::new(data))
+        });
+    }
+
+    if remaining == PDF_FONT_BYTES_LIMIT {
+        return fontdb;
+    }
+    // The database has not been exposed to usvg yet. Clone the face metadata
+    // in its original order, including the index of every face in a TTC file.
+    let mut retained = Database::new();
+    for face in fontdb.faces() {
+        let mut face = face.clone();
+        if let Source::File(path) = &face.source {
+            if let Some(Some(data)) = cached.get(path) {
+                face.source = Source::SharedFile(path.clone(), data.clone());
+            }
+        }
+        retained.push_face_info(face);
+    }
+    retained
+}
+
 /// 폰트 데이터베이스를 초기화 (시스템 폰트 + 프로젝트 폰트 로드)
 #[cfg(not(target_arch = "wasm32"))]
-fn create_fontdb(options: &PdfExportOptions) -> usvg::fontdb::Database {
+fn create_fontdb(options: &PdfExportOptions, retain_file_bytes: bool) -> usvg::fontdb::Database {
     let mut fontdb = usvg::fontdb::Database::new();
     fontdb.load_system_fonts();
     // [#2864] 조달 순서는 renderer::font_paths 가 단일 정의한다.
     // 종전의 ttfs/hwp·ttfs/windows(로컬 전용)와 /mnt/c/Windows/Fonts(WSL2 전용)는
     // 제거했다 — 서버·컨테이너에서 무의미하고 /mnt/c 는 #2268 간헐 행의 원인이었다.
     crate::renderer::font_paths::load_into_fontdb(&mut fontdb, &options.font_paths);
+    if retain_file_bytes {
+        fontdb = retain_pdf_font_bytes(
+            fontdb,
+            [
+                &options.fallback_serif,
+                &options.fallback_sans,
+                &options.fallback_mono,
+            ],
+        );
+    }
     fontdb.set_serif_family(options.fallback_serif.as_str());
     fontdb.set_sans_serif_family(options.fallback_sans.as_str());
     fontdb.set_monospace_family(options.fallback_mono.as_str());
@@ -2453,7 +2531,7 @@ where
     use pdf_writer::{Finish, Pdf, Ref};
     use std::collections::HashMap;
 
-    let fontdb = create_fontdb(export_options);
+    let fontdb = create_fontdb(export_options, svg_pages.len() > 1);
     let mut options = usvg::Options::default();
     options.fontdb = std::sync::Arc::new(fontdb);
     options.font_resolver.select_fallback = pdf_font_fallback_selector_with_limits(
