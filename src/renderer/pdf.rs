@@ -2453,7 +2453,11 @@ where
     use pdf_writer::{Finish, Pdf, Ref};
     use std::collections::HashMap;
 
-    let fontdb = create_fontdb(export_options);
+    let mut fontdb = create_fontdb(export_options);
+    if svg_pages.len() > 1 {
+        // One export owns a bounded cache shared by the SVG rendering passes.
+        fontdb.enable_file_data_cache(128 * 1024 * 1024);
+    }
     let mut options = usvg::Options::default();
     options.fontdb = std::sync::Arc::new(fontdb);
     options.font_resolver.select_fallback = pdf_font_fallback_selector_with_limits(
